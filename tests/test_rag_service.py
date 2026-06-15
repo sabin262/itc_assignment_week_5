@@ -133,6 +133,7 @@ class FakeChatClient:
     def __init__(self) -> None:
         self.calls: list[dict[str, object]] = []
         self.verification_calls: list[dict[str, object]] = []
+        self.answer_text = "Rent is due on the first day."
         self.verification = GuardrailResult(
             overall_supported=True,
             checks=[
@@ -163,7 +164,7 @@ class FakeChatClient:
             }
         )
         return RAGChatAnswer(
-            answer="Rent is due on the first day.",
+            answer=self.answer_text,
             citations=[
                 RAGCitation(
                     key="model-made-up-key",
@@ -1014,6 +1015,535 @@ def test_chat_answers_exact_summary_lookups_without_vector_or_llm(question, expe
     assert response.citations[0].chunk_index == -1
     assert vector_store.queries == []
     assert chat_client.calls == []
+
+
+def test_chat_answers_multi_field_summary_lookup_without_vector_or_llm():
+    vector_store = FakeVectorStore()
+    embedding_client = FakeEmbeddingClient()
+    embedding_client.fail_on_call = True
+    chat_client = FakeChatClient()
+    summary_store = FakeSummaryStore()
+    summary_store.records = [
+        custom_summary_record(
+            "sample_leases/rowan_mews.txt",
+            rent="1,250 pounds",
+            numeric_rent=1250,
+            property_address="19 Rowan Mews, Cambridge CB4 1ZX",
+        )
+    ]
+    service = make_service(
+        vector_store=vector_store,
+        embedding_client=embedding_client,
+        chat_client=chat_client,
+        summary_store=summary_store,
+    )
+
+    response = service.chat(
+        question="Tell me the rent and address.",
+        lease_keys=["sample_leases/rowan_mews.txt"],
+        history=[],
+        top_k=5,
+    )
+
+    assert response.answer == (
+        "For 19 Rowan Mews, Cambridge CB4 1ZX:\n\n"
+        "- Monthly rent: 1,250 pounds\n"
+        "- Property address: 19 Rowan Mews, Cambridge CB4 1ZX"
+    )
+    assert len(response.citations) == 1
+    assert response.citations[0].source_type == "summary"
+    assert response.citations[0].chunk_index == -1
+    assert vector_store.queries == []
+    assert chat_client.calls == []
+
+
+def test_chat_answers_multi_field_lookup_for_multiple_leases():
+    summary_store = FakeSummaryStore()
+    summary_store.records = [
+        custom_summary_record(
+            "sample_leases/lease_a.txt",
+            tenant_name="Priya Shah",
+            landlord_name="Morgan Properties",
+            security_deposit_amount="1,000 pounds",
+            property_address="19 Rowan Mews, Cambridge CB4 1ZX",
+            rent="1,250 pounds",
+            numeric_rent=1250,
+        ),
+        custom_summary_record(
+            "sample_leases/lease_b.txt",
+            tenant_name="Amelia Chen",
+            landlord_name="Harbour Estates",
+            security_deposit_amount="2,000 pounds",
+            property_address="Unit 1206, Riverside Lofts, Leeds LS1 4PD",
+            rent="1,875 pounds",
+            numeric_rent=1875,
+        ),
+    ]
+    embedding_client = FakeEmbeddingClient()
+    embedding_client.fail_on_call = True
+    chat_client = FakeChatClient()
+    service = make_service(
+        embedding_client=embedding_client,
+        chat_client=chat_client,
+        summary_store=summary_store,
+    )
+
+    response = service.chat(
+        question="What are the tenant, landlord, rent, and deposit?",
+        lease_keys=[],
+        history=[],
+        top_k=5,
+    )
+
+    assert response.answer == (
+        "The requested lease details are:\n\n"
+        "- For 19 Rowan Mews, Cambridge CB4 1ZX:\n"
+        "  - Tenant name: Priya Shah\n"
+        "  - Landlord name: Morgan Properties\n"
+        "  - Monthly rent: 1,250 pounds\n"
+        "  - Security deposit: 1,000 pounds\n\n"
+        "- For Unit 1206, Riverside Lofts, Leeds LS1 4PD:\n"
+        "  - Tenant name: Amelia Chen\n"
+        "  - Landlord name: Harbour Estates\n"
+        "  - Monthly rent: 1,875 pounds\n"
+        "  - Security deposit: 2,000 pounds"
+    )
+    assert len(response.citations) == 2
+    assert chat_client.calls == []
+
+
+def test_chat_multi_field_lookup_respects_selected_lease_filter():
+    summary_store = FakeSummaryStore()
+    summary_store.records = [
+        custom_summary_record(
+            "sample_leases/lease_a.txt",
+            property_address="12 Garden Street",
+            rent="1,500 pounds",
+        ),
+        custom_summary_record(
+            "sample_leases/lease_b.txt",
+            property_address="22 Oak Avenue",
+            rent="1,100 pounds",
+            numeric_rent=1100,
+        ),
+    ]
+    embedding_client = FakeEmbeddingClient()
+    embedding_client.fail_on_call = True
+    service = make_service(
+        embedding_client=embedding_client,
+        chat_client=FakeChatClient(),
+        summary_store=summary_store,
+    )
+
+    response = service.chat(
+        question="Tell me the rent and address.",
+        lease_keys=["sample_leases/lease_b.txt"],
+        history=[],
+        top_k=5,
+    )
+
+    assert "22 Oak Avenue" in response.answer
+    assert "1,100 pounds" in response.answer
+    assert "12 Garden Street" not in response.answer
+    assert len(response.citations) == 1
+    assert response.citations[0].key == "sample_leases/lease_b.txt"
+
+
+def test_chat_multi_field_lookup_shows_missing_values():
+    summary_store = FakeSummaryStore()
+    summary_store.records = [
+        custom_summary_record(
+            "sample_leases/missing_values.txt",
+            rent=None,
+            numeric_rent=None,
+            security_deposit_amount=None,
+            property_address="44 Missing Fields Road",
+        )
+    ]
+    embedding_client = FakeEmbeddingClient()
+    embedding_client.fail_on_call = True
+    chat_client = FakeChatClient()
+    service = make_service(
+        embedding_client=embedding_client,
+        chat_client=chat_client,
+        summary_store=summary_store,
+    )
+
+    response = service.chat(
+        question="Tell me the rent and deposit.",
+        lease_keys=[],
+        history=[],
+        top_k=5,
+    )
+
+    assert response.answer == (
+        "For 44 Missing Fields Road:\n\n"
+        "- Monthly rent: Not stated in the indexed summary\n"
+        "- Security deposit: Not stated in the indexed summary"
+    )
+    assert chat_client.calls == []
+
+
+def test_chat_multi_field_lookup_formats_list_fields_as_bullets():
+    summary_store = FakeSummaryStore()
+    summary_store.records = [
+        custom_summary_record(
+            "sample_leases/lease_a.txt",
+            property_address="12 Garden Street",
+            rent="1,500 pounds",
+            tenant_obligations=[
+                "Keep the home clean.",
+                "Report maintenance problems promptly.",
+            ],
+        )
+    ]
+    embedding_client = FakeEmbeddingClient()
+    embedding_client.fail_on_call = True
+    service = make_service(
+        embedding_client=embedding_client,
+        chat_client=FakeChatClient(),
+        summary_store=summary_store,
+    )
+
+    response = service.chat(
+        question="What are the tenant obligations and rent?",
+        lease_keys=[],
+        history=[],
+        top_k=5,
+    )
+
+    assert response.answer == (
+        "For 12 Garden Street:\n\n"
+        "- Tenant obligations:\n"
+        "  - Keep the home clean.\n"
+        "  - Report maintenance problems promptly.\n"
+        "- Monthly rent: 1,500 pounds"
+    )
+
+
+def test_chat_lists_rents_and_recommends_lowest_rent_without_rag_calls():
+    vector_store = FakeVectorStore()
+    embedding_client = FakeEmbeddingClient()
+    embedding_client.fail_on_call = True
+    chat_client = FakeChatClient()
+    summary_store = FakeSummaryStore()
+    summary_store.records = [
+        custom_summary_record(
+            "sample_leases/rowan_mews.txt",
+            rent="1,200 pounds",
+            numeric_rent=1200,
+            property_address="19 Rowan Mews",
+            tenant_name="Priya Shah",
+        ),
+        custom_summary_record(
+            "sample_leases/riverside_lofts.txt",
+            rent="1,875 pounds",
+            numeric_rent=1875,
+            property_address="Unit 1206, Riverside Lofts",
+            tenant_name="Amelia Chen",
+        ),
+    ]
+    service = make_service(
+        vector_store=vector_store,
+        embedding_client=embedding_client,
+        chat_client=chat_client,
+        summary_store=summary_store,
+    )
+
+    response = service.chat(
+        question="List the rent and tell me which is recommended based on low rent.",
+        lease_keys=[],
+        history=[],
+        top_k=5,
+    )
+
+    assert "The monthly rents for the leases are:" in response.answer
+    assert "- For 19 Rowan Mews: 1,200 pounds" in response.answer
+    assert "- For Unit 1206, Riverside Lofts: 1,875 pounds" in response.answer
+    assert "Recommended based on" in response.answer
+    assert "19 Rowan Mews has the" in response.answer
+    assert "1,200 pounds" in response.answer
+    assert vector_store.queries == []
+    assert chat_client.calls == []
+    assert {citation.source_type for citation in response.citations} == {"summary"}
+
+
+def test_chat_shows_rent_address_and_cheapest_without_rag_calls():
+    vector_store = FakeVectorStore()
+    embedding_client = FakeEmbeddingClient()
+    embedding_client.fail_on_call = True
+    chat_client = FakeChatClient()
+    summary_store = FakeSummaryStore()
+    summary_store.records = [
+        custom_summary_record(
+            "sample_leases/lease_a.txt",
+            rent="1,200 pounds",
+            numeric_rent=1200,
+            property_address="19 Rowan Mews",
+        ),
+        custom_summary_record(
+            "sample_leases/lease_b.txt",
+            rent="1,875 pounds",
+            numeric_rent=1875,
+            property_address="Unit 1206, Riverside Lofts",
+        ),
+    ]
+    service = make_service(
+        vector_store=vector_store,
+        embedding_client=embedding_client,
+        chat_client=chat_client,
+        summary_store=summary_store,
+    )
+
+    response = service.chat(
+        question="Show rent and address and which is cheapest.",
+        lease_keys=[],
+        history=[],
+        top_k=5,
+    )
+
+    assert "The requested lease details are:" in response.answer
+    assert "- Monthly rent: 1,200 pounds" in response.answer
+    assert "- Property address: 19 Rowan Mews" in response.answer
+    assert "The cheapest monthly rent is 1,200 pounds." in response.answer
+    assert "lease_a.txt" not in response.answer
+    assert vector_store.queries == []
+    assert chat_client.calls == []
+
+
+def test_chat_lists_deposits_and_lowest_deposit_without_rag_calls():
+    vector_store = FakeVectorStore()
+    embedding_client = FakeEmbeddingClient()
+    embedding_client.fail_on_call = True
+    chat_client = FakeChatClient()
+    summary_store = FakeSummaryStore()
+    summary_store.records = [
+        custom_summary_record(
+            "sample_leases/lease_a.txt",
+            security_deposit_amount="900 pounds",
+            property_address="19 Rowan Mews",
+        ),
+        custom_summary_record(
+            "sample_leases/lease_b.txt",
+            security_deposit_amount="600 pounds",
+            property_address="Unit 1206, Riverside Lofts",
+        ),
+    ]
+    service = make_service(
+        vector_store=vector_store,
+        embedding_client=embedding_client,
+        chat_client=chat_client,
+        summary_store=summary_store,
+    )
+
+    response = service.chat(
+        question="List deposits and which has the lowest deposit.",
+        lease_keys=[],
+        history=[],
+        top_k=5,
+    )
+
+    assert "The security deposits for the leases are:" in response.answer
+    assert "- For 19 Rowan Mews: 900 pounds" in response.answer
+    assert "- For Unit 1206, Riverside Lofts: 600 pounds" in response.answer
+    assert "The lowest security deposit is 600 pounds." in response.answer
+    assert "Unit 1206, Riverside Lofts" in response.answer
+    assert vector_store.queries == []
+    assert chat_client.calls == []
+
+
+def test_chat_combines_deterministic_lookup_with_rag_for_repair_terms():
+    vector_store = FakeVectorStore()
+    vector_store.query_chunks = [
+        chunk(
+            "sample_leases/lease_a.txt",
+            "Repairs: The landlord must keep the structure and heating in repair.",
+            2,
+            section_heading="Repairs",
+        )
+    ]
+    chat_client = FakeChatClient()
+    chat_client.answer_text = (
+        "Based on the retrieved repair terms, the lease has clear landlord "
+        "repair responsibilities."
+    )
+    summary_store = FakeSummaryStore()
+    summary_store.records = [
+        custom_summary_record(
+            "sample_leases/lease_a.txt",
+            rent="1,200 pounds",
+            numeric_rent=1200,
+            property_address="19 Rowan Mews",
+        )
+    ]
+    service = make_service(
+        vector_store=vector_store,
+        chat_client=chat_client,
+        summary_store=summary_store,
+    )
+
+    response = service.chat(
+        question="List the rent and explain which lease has better repair terms.",
+        lease_keys=[],
+        history=[],
+        top_k=5,
+    )
+
+    assert "For 19 Rowan Mews, the monthly rent is 1,200 pounds." in response.answer
+    assert "Additional context from retrieved lease text:" in response.answer
+    assert "clear landlord repair responsibilities" in response.answer
+    assert vector_store.queries
+    assert chat_client.calls
+    assert {citation.source_type for citation in response.citations} == {
+        "summary",
+        "chunk",
+    }
+
+
+def test_chat_combines_rent_lookup_with_rag_for_pets_clause():
+    vector_store = FakeVectorStore()
+    vector_store.query_chunks = [
+        chunk(
+            "sample_leases/lease_a.txt",
+            "Pets: The tenant may keep one cat with the landlord's written consent.",
+            3,
+            section_heading="Pets",
+        )
+    ]
+    chat_client = FakeChatClient()
+    chat_client.answer_text = (
+        "The pets clause says a tenant may keep one cat with written consent."
+    )
+    summary_store = FakeSummaryStore()
+    summary_store.records = [
+        custom_summary_record(
+            "sample_leases/lease_a.txt",
+            rent="1,200 pounds",
+            numeric_rent=1200,
+            property_address="19 Rowan Mews",
+        ),
+        custom_summary_record(
+            "sample_leases/lease_b.txt",
+            rent="1,875 pounds",
+            numeric_rent=1875,
+            property_address="Unit 1206, Riverside Lofts",
+        ),
+    ]
+    service = make_service(
+        vector_store=vector_store,
+        chat_client=chat_client,
+        summary_store=summary_store,
+    )
+
+    response = service.chat(
+        question="What is the rent and what does it say about pets?",
+        lease_keys=["sample_leases/lease_a.txt"],
+        history=[],
+        top_k=5,
+    )
+
+    assert "For 19 Rowan Mews, the monthly rent is 1,200 pounds." in response.answer
+    assert "Additional context from retrieved lease text:" in response.answer
+    assert "tenant may keep one cat" in response.answer
+    assert vector_store.queries[0]["lease_keys"] == ["sample_leases/lease_a.txt"]
+    assert chat_client.calls
+    assert {citation.source_type for citation in response.citations} == {
+        "summary",
+        "chunk",
+    }
+
+
+def test_chat_combines_deposit_lookup_with_rag_for_utilities_clause():
+    vector_store = FakeVectorStore()
+    vector_store.query_chunks = [
+        chunk(
+            "sample_leases/lease_a.txt",
+            "Utilities: The tenant pays electricity, gas, water, and broadband.",
+            4,
+            section_heading="Utilities",
+        )
+    ]
+    chat_client = FakeChatClient()
+    chat_client.answer_text = (
+        "The utilities clause says the tenant pays electricity, gas, water, and "
+        "broadband."
+    )
+    summary_store = FakeSummaryStore()
+    summary_store.records = [
+        custom_summary_record(
+            "sample_leases/lease_a.txt",
+            security_deposit_amount="900 pounds",
+            property_address="19 Rowan Mews",
+        ),
+        custom_summary_record(
+            "sample_leases/lease_b.txt",
+            security_deposit_amount="600 pounds",
+            property_address="Unit 1206, Riverside Lofts",
+        ),
+    ]
+    service = make_service(
+        vector_store=vector_store,
+        chat_client=chat_client,
+        summary_store=summary_store,
+    )
+
+    response = service.chat(
+        question="List deposits and what does it say about utilities?",
+        lease_keys=[],
+        history=[],
+        top_k=5,
+    )
+
+    assert "The security deposits for the leases are:" in response.answer
+    assert "- For 19 Rowan Mews: 900 pounds" in response.answer
+    assert "- For Unit 1206, Riverside Lofts: 600 pounds" in response.answer
+    assert "Additional context from retrieved lease text:" in response.answer
+    assert "tenant pays electricity" in response.answer
+    assert vector_store.queries
+    assert chat_client.calls
+
+
+def test_chat_combines_rent_lookup_with_rag_for_guest_rules():
+    vector_store = FakeVectorStore()
+    vector_store.query_chunks = [
+        chunk(
+            "sample_leases/lease_a.txt",
+            "Guest rules: Overnight guests may stay no more than seven nights.",
+            5,
+            section_heading="Guest rules",
+        )
+    ]
+    chat_client = FakeChatClient()
+    chat_client.answer_text = (
+        "The guest rules say overnight guests may stay no more than seven nights."
+    )
+    summary_store = FakeSummaryStore()
+    summary_store.records = [
+        custom_summary_record(
+            "sample_leases/lease_a.txt",
+            rent="1,200 pounds",
+            numeric_rent=1200,
+            property_address="19 Rowan Mews",
+        )
+    ]
+    service = make_service(
+        vector_store=vector_store,
+        chat_client=chat_client,
+        summary_store=summary_store,
+    )
+
+    response = service.chat(
+        question="What is the rent and explain the guest rules?",
+        lease_keys=[],
+        history=[],
+        top_k=5,
+    )
+
+    assert "For 19 Rowan Mews, the monthly rent is 1,200 pounds." in response.answer
+    assert "Additional context from retrieved lease text:" in response.answer
+    assert "overnight guests may stay no more than seven nights" in response.answer
+    assert vector_store.queries
+    assert chat_client.calls
 
 
 def test_chat_exact_summary_lookup_respects_selected_lease_filter():

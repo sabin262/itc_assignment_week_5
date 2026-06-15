@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from pathlib import PurePosixPath
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 from openai import AzureOpenAI
 from pydantic import ValidationError
@@ -134,6 +134,14 @@ class SummaryComparisonSpec:
 class SummaryComparisonRequest:
     spec: SummaryComparisonSpec
     mode: str
+    intent: str = "comparison"
+
+
+@dataclass(frozen=True)
+class SummaryChatPlan:
+    lookup_fields: list[SummaryFieldSpec]
+    comparison_requests: list[SummaryComparisonRequest]
+    requires_rag: bool = False
 
 
 class AzureEmbeddingClient:
@@ -892,69 +900,112 @@ class RAGService:
                 self._s3_prefix,
                 validated_lease_keys or None,
             )
-            deterministic = _answer_summary_deterministic_question(question, summaries)
-            if deterministic is not None:
+            plan = _summary_chat_plan(question)
+            deterministic = _answer_summary_chat_plan(question, summaries, plan)
+            if deterministic is not None and not plan.requires_rag:
                 return deterministic
-            chunks: list[LeaseChunk]
-            if _summary_comparison_request(question) is not None:
-                chunks = self._reconstructed_chunks_for_chat(validated_lease_keys)
-            else:
-                query_embedding = self._embedding_client.embed_texts([question], trace=trace)[0]
-                chunks = self._vector_store.query(
-                    query_embedding,
-                    top_k,
-                    lease_keys=validated_lease_keys,
-                )
-                if not chunks and not summaries:
-                    chunks = self._reconstructed_chunks_for_chat(validated_lease_keys)
-            answer = self._chat_client.answer(question, history, chunks, summaries, trace=trace)
-            verification = self._chat_client.verify_answer(
-                question,
-                answer.answer,
-                chunks,
-                summaries,
+
+            rag_question = question
+            if deterministic is not None:
+                rag_question = _rag_question_for_mixed_plan(question, plan)
+
+            rag_response = self._answer_with_rag(
+                question=question,
+                llm_question=rag_question,
+                history=history,
+                top_k=top_k,
+                summaries=summaries,
+                validated_lease_keys=validated_lease_keys,
                 trace=trace,
             )
-            warnings = _build_chat_guardrail_warnings(verification)
-            response_answer = answer.answer
-            if verification.overall_supported is not True:
-                response_answer = (
-                    "I could not verify the generated answer against the indexed "
-                    "lease context, so I cannot answer that confidently from the "
-                    "available lease information."
+            if deterministic is not None:
+                return _combine_deterministic_and_rag_responses(
+                    question,
+                    deterministic,
+                    rag_response,
                 )
-
-            eval_result: RAGEvalResult | None = None
-            try:
-                from app.evaluation_service import evaluate_rag_response
-                from app.llm_client import get_langchain_embeddings, get_langchain_llm
-
-                lc_llm = get_langchain_llm(self._embedding_client._settings)
-                lc_emb = get_langchain_embeddings(self._embedding_client._settings)
-                eval_result = evaluate_rag_response(
-                    question=question,
-                    answer=response_answer,
-                    contexts=[c.text for c in chunks],
-                    langchain_llm=lc_llm,
-                    langchain_embeddings=lc_emb,
-                )
-            except Exception:
-                pass
-
-            return RAGChatResponse(
-                question=question,
-                answer=response_answer,
-                citations=[
-                    *[_summary_citation(summary) for summary in summaries],
-                    *[_citation(chunk) for chunk in chunks],
-                ],
-                verification=verification,
-                warnings=warnings,
-                eval=eval_result,
-            )
+            return rag_response
         finally:
             if self._langfuse:
                 self._langfuse.flush()
+
+    def _answer_with_rag(
+        self,
+        question: str,
+        llm_question: str,
+        history: list[RAGChatMessage],
+        top_k: int,
+        summaries: list[LeaseSummaryRecord],
+        validated_lease_keys: list[str],
+        trace: Any | None,
+    ) -> RAGChatResponse:
+        chunks: list[LeaseChunk]
+        if _summary_comparison_request(question) is not None and not summaries:
+            chunks = self._reconstructed_chunks_for_chat(validated_lease_keys)
+        else:
+            query_embedding = self._embedding_client.embed_texts(
+                [llm_question],
+                trace=trace,
+            )[0]
+            chunks = self._vector_store.query(
+                query_embedding,
+                top_k,
+                lease_keys=validated_lease_keys,
+            )
+            if not chunks and not summaries:
+                chunks = self._reconstructed_chunks_for_chat(validated_lease_keys)
+
+        answer = self._chat_client.answer(
+            llm_question,
+            history,
+            chunks,
+            summaries,
+            trace=trace,
+        )
+        verification = self._chat_client.verify_answer(
+            llm_question,
+            answer.answer,
+            chunks,
+            summaries,
+            trace=trace,
+        )
+        warnings = _build_chat_guardrail_warnings(verification)
+        response_answer = answer.answer
+        if verification.overall_supported is not True:
+            response_answer = (
+                "I could not verify the generated answer against the indexed "
+                "lease context, so I cannot answer that confidently from the "
+                "available lease information."
+            )
+
+        eval_result: RAGEvalResult | None = None
+        try:
+            from app.evaluation_service import evaluate_rag_response
+            from app.llm_client import get_langchain_embeddings, get_langchain_llm
+
+            lc_llm = get_langchain_llm(self._embedding_client._settings)
+            lc_emb = get_langchain_embeddings(self._embedding_client._settings)
+            eval_result = evaluate_rag_response(
+                question=llm_question,
+                answer=response_answer,
+                contexts=[c.text for c in chunks],
+                langchain_llm=lc_llm,
+                langchain_embeddings=lc_emb,
+            )
+        except Exception:
+            pass
+
+        return RAGChatResponse(
+            question=question,
+            answer=response_answer,
+            citations=[
+                *[_summary_citation(summary) for summary in summaries],
+                *[_citation(chunk) for chunk in chunks],
+            ],
+            verification=verification,
+            warnings=warnings,
+            eval=eval_result,
+        )
 
     def _reconstructed_chunks_for_chat(
         self,
@@ -1510,12 +1561,25 @@ RENT_DUE_FIELD = SummaryFieldSpec(
 MONTHLY_RENT_FIELD = SummaryFieldSpec(
     field_name="monthly_rent_amount",
     label="monthly rent",
-    aliases=("monthly rent", "rent amount", "rent", "rental amount", "price", "cost"),
+    aliases=(
+        "monthly rent",
+        "monthly rents",
+        "rent amount",
+        "rent amounts",
+        "rent",
+        "rents",
+        "rental amount",
+        "rental amounts",
+        "price",
+        "prices",
+        "cost",
+        "costs",
+    ),
 )
 SECURITY_DEPOSIT_FIELD = SummaryFieldSpec(
     field_name="security_deposit_amount",
     label="security deposit",
-    aliases=("security deposit", "deposit"),
+    aliases=("security deposit", "security deposits", "deposit", "deposits"),
 )
 NOTICE_PERIOD_FIELD = SummaryFieldSpec(
     field_name="notice_period_to_vacate",
@@ -1566,7 +1630,7 @@ LANDLORD_NAME_FIELD = SummaryFieldSpec(
 PROPERTY_ADDRESS_FIELD = SummaryFieldSpec(
     field_name="property_address",
     label="property address",
-    aliases=("property address", "address", "property"),
+    aliases=("property address", "property addresses", "address", "addresses"),
 )
 PLAIN_SUMMARY_FIELD = SummaryFieldSpec(
     field_name="plain_english_summary",
@@ -1667,6 +1731,158 @@ WORD_NUMBERS = {
     "eleven": 11,
     "twelve": 12,
 }
+LOOKUP_LISTING_TERMS = (
+    "list",
+    "show",
+    "show me",
+    "give me",
+    "provide",
+    "include",
+    "tell me",
+    "what are",
+    "who are",
+    "when are",
+)
+RECOMMENDATION_TERMS = (
+    "recommend",
+    "recommended",
+    "recommendation",
+    "which should i choose",
+    "which one should i choose",
+    "best option",
+    "best lease",
+    "best property",
+)
+LOW_RENT_RECOMMENDATION_TERMS = (
+    "low rent",
+    "lower rent",
+    "lowest rent",
+    "cheap rent",
+    "cheapest rent",
+    "affordable rent",
+    "low price",
+    "lowest price",
+    "cheapest price",
+)
+LOW_DEPOSIT_RECOMMENDATION_TERMS = (
+    "low deposit",
+    "lower deposit",
+    "lowest deposit",
+    "small deposit",
+    "smallest deposit",
+)
+MISSING_LOOKUP_TERMS = (
+    "missing",
+    "not listed",
+    "not provided",
+    "not available",
+    "without",
+)
+RAG_RESIDUAL_TERMS = (
+    "explain",
+    "why",
+    "better",
+    "worse",
+    "repair",
+    "repairs",
+    "maintenance",
+    "risk",
+    "risks",
+    "pros",
+    "cons",
+    "advantage",
+    "advantages",
+    "disadvantage",
+    "disadvantages",
+    "compare the wording",
+    "based on the clauses",
+)
+LEASE_CLAUSE_TOPIC_TERMS = (
+    "alteration",
+    "alterations",
+    "assignment",
+    "clause",
+    "clauses",
+    "entry",
+    "fee",
+    "fees",
+    "guest",
+    "guests",
+    "insurance",
+    "maintenance",
+    "noise",
+    "parking",
+    "pet",
+    "pets",
+    "policy",
+    "policies",
+    "renewal",
+    "repair",
+    "repairs",
+    "restriction",
+    "restrictions",
+    "rule",
+    "rules",
+    "special condition",
+    "special conditions",
+    "subletting",
+    "termination",
+    "utilities",
+    "utility",
+)
+GENERIC_UNCOVERED_WORDS = {
+    "a",
+    "about",
+    "all",
+    "an",
+    "and",
+    "any",
+    "are",
+    "as",
+    "based",
+    "be",
+    "can",
+    "could",
+    "do",
+    "does",
+    "for",
+    "from",
+    "give",
+    "has",
+    "have",
+    "how",
+    "i",
+    "in",
+    "include",
+    "is",
+    "it",
+    "lease",
+    "leases",
+    "list",
+    "me",
+    "much",
+    "many",
+    "amount",
+    "of",
+    "on",
+    "one",
+    "or",
+    "please",
+    "provide",
+    "say",
+    "selected",
+    "show",
+    "tell",
+    "the",
+    "there",
+    "to",
+    "what",
+    "when",
+    "which",
+    "who",
+    "with",
+    "would",
+}
 
 
 def _answer_summary_deterministic_question(
@@ -1676,18 +1892,320 @@ def _answer_summary_deterministic_question(
     if not summaries:
         return None
 
-    comparison = _summary_comparison_request(question)
-    if comparison is not None:
-        return _answer_summary_comparison_question(question, summaries, comparison)
+    plan = _summary_chat_plan(question)
+    if plan.requires_rag:
+        return None
+    return _answer_summary_chat_plan(question, summaries, plan)
 
-    if _has_summary_comparison_intent(question):
+
+def _answer_summary_chat_plan(
+    question: str,
+    summaries: list[LeaseSummaryRecord],
+    plan: SummaryChatPlan,
+) -> RAGChatResponse | None:
+    if not summaries:
         return None
 
-    lookup = _summary_lookup_field(question)
-    if lookup is not None:
-        return _answer_summary_lookup_question(question, summaries, lookup)
+    responses: list[RAGChatResponse] = []
+    if len(plan.lookup_fields) == 1:
+        responses.append(
+            _answer_summary_lookup_question(question, summaries, plan.lookup_fields[0])
+        )
+    elif len(plan.lookup_fields) > 1:
+        responses.append(
+            _answer_summary_multi_lookup_question(question, summaries, plan.lookup_fields)
+        )
 
-    return None
+    for comparison in plan.comparison_requests:
+        responses.append(
+            _answer_summary_comparison_question(question, summaries, comparison)
+        )
+
+    if not responses:
+        return None
+    if len(responses) == 1:
+        return responses[0]
+
+    answer = "\n\n".join(response.answer for response in responses if response.answer)
+    citations = _dedupe_citations(
+        citation
+        for response in responses
+        for citation in response.citations
+    )
+    evidence = "; ".join(
+        str(check.evidence)
+        for response in responses
+        for check in response.verification.checks
+        if check.evidence
+    )
+    return RAGChatResponse(
+        question=question,
+        answer=answer,
+        citations=citations,
+        verification=_supported_chat_verification(answer, evidence or answer),
+        warnings=[],
+    )
+
+
+def _combine_deterministic_and_rag_responses(
+    question: str,
+    deterministic: RAGChatResponse,
+    rag_response: RAGChatResponse,
+) -> RAGChatResponse:
+    answer = (
+        f"{deterministic.answer}\n\n"
+        "Additional context from retrieved lease text:\n\n"
+        f"{rag_response.answer}"
+    )
+    return RAGChatResponse(
+        question=question,
+        answer=answer,
+        citations=_dedupe_citations(
+            [*deterministic.citations, *rag_response.citations]
+        ),
+        verification=_combine_chat_verifications(
+            deterministic.verification,
+            rag_response.verification,
+        ),
+        warnings=[*deterministic.warnings, *rag_response.warnings],
+        eval=rag_response.eval,
+    )
+
+
+def _combine_chat_verifications(
+    deterministic: GuardrailResult,
+    rag: GuardrailResult,
+) -> GuardrailResult:
+    return GuardrailResult(
+        overall_supported=(
+            deterministic.overall_supported is True
+            and rag.overall_supported is True
+        ),
+        checks=[*deterministic.checks, *rag.checks],
+    )
+
+
+def _dedupe_citations(citations: Iterable[RAGCitation]) -> list[RAGCitation]:
+    unique: list[RAGCitation] = []
+    seen: set[tuple[str, str, int, str, str | None]] = set()
+    for citation in citations:
+        key = (
+            citation.source_type or "",
+            citation.key,
+            citation.chunk_index,
+            citation.snippet,
+            citation.filename,
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(citation)
+    return unique
+
+
+def _rag_question_for_mixed_plan(question: str, plan: SummaryChatPlan) -> str:
+    deterministic_parts: list[str] = []
+    if plan.lookup_fields:
+        deterministic_parts.append(
+            "summary lookups for "
+            + ", ".join(field.label for field in plan.lookup_fields)
+        )
+    if plan.comparison_requests:
+        deterministic_parts.append(
+            "summary comparisons for "
+            + ", ".join(
+                request.spec.field.label for request in plan.comparison_requests
+            )
+        )
+    deterministic_description = "; ".join(deterministic_parts)
+    return (
+        f"{question}\n\n"
+        "The following factual parts are answered separately from indexed "
+        f"lease summaries: {deterministic_description}. "
+        "Use retrieved lease text to answer only the remaining qualitative, "
+        "explanatory, or clause-specific part of the user question. Do not repeat "
+        "the separate factual summary lookup unless needed for context."
+    )
+
+
+def _summary_chat_plan(question: str) -> SummaryChatPlan:
+    cleaned = _clean_question(question)
+    comparison_requests = _summary_comparison_requests(question)
+    lookup_fields = _summary_lookup_fields_for_plan(cleaned, comparison_requests)
+    requires_rag = _summary_plan_requires_rag(
+        cleaned,
+        lookup_fields,
+        comparison_requests,
+    )
+    return SummaryChatPlan(
+        lookup_fields=lookup_fields,
+        comparison_requests=comparison_requests,
+        requires_rag=requires_rag,
+    )
+
+
+def _summary_lookup_fields_for_plan(
+    cleaned_question: str,
+    comparison_requests: list[SummaryComparisonRequest],
+) -> list[SummaryFieldSpec]:
+    lookups = _summary_lookup_fields(cleaned_question)
+    if not comparison_requests:
+        if _has_summary_comparison_intent(cleaned_question):
+            return []
+        return lookups
+
+    comparison_field_names = {
+        request.spec.field.field_name for request in comparison_requests
+    }
+    non_comparison_lookups = [
+        field for field in lookups if field.field_name not in comparison_field_names
+    ]
+    if non_comparison_lookups or _has_lookup_listing_intent(cleaned_question):
+        return lookups
+    return []
+
+
+def _has_lookup_listing_intent(cleaned_question: str) -> bool:
+    return _contains_any(cleaned_question, LOOKUP_LISTING_TERMS)
+
+
+def _summary_plan_requires_rag(
+    cleaned_question: str,
+    lookup_fields: list[SummaryFieldSpec],
+    comparison_requests: list[SummaryComparisonRequest],
+) -> bool:
+    if not lookup_fields and not comparison_requests:
+        return False
+    covered_spans = _summary_plan_covered_spans(
+        cleaned_question,
+        lookup_fields,
+        comparison_requests,
+    )
+    if _has_uncovered_clause_topic(cleaned_question, covered_spans):
+        return True
+    if _has_unhandled_recommendation_intent(cleaned_question, comparison_requests):
+        return True
+    if _has_uncovered_phrase(cleaned_question, RAG_RESIDUAL_TERMS, covered_spans):
+        return True
+    return _has_meaningful_uncovered_terms(cleaned_question, covered_spans)
+
+
+def _summary_plan_covered_spans(
+    cleaned_question: str,
+    lookup_fields: list[SummaryFieldSpec],
+    comparison_requests: list[SummaryComparisonRequest],
+) -> list[tuple[int, int]]:
+    spans: list[tuple[int, int]] = []
+    for field in lookup_fields:
+        spans.extend(_summary_field_match_spans(cleaned_question, field))
+
+    comparison_terms = (
+        LOWER_COMPARISON_TERMS
+        + UPPER_COMPARISON_TERMS
+        + IMPLIED_RENT_LOWEST_TERMS
+        + IMPLIED_RENT_HIGHEST_TERMS
+    )
+    for request in comparison_requests:
+        spans.extend(_summary_field_match_spans(cleaned_question, request.spec.field))
+        spans.extend(_phrase_spans_for_terms(cleaned_question, comparison_terms))
+        spans.extend(
+            _phrase_spans_for_terms(cleaned_question, IMPLIED_RENT_SUBJECT_TERMS)
+        )
+        if request.intent == "recommendation":
+            spans.extend(_phrase_spans_for_terms(cleaned_question, RECOMMENDATION_TERMS))
+            spans.extend(
+                _phrase_spans_for_terms(cleaned_question, LOW_RENT_RECOMMENDATION_TERMS)
+            )
+            spans.extend(
+                _phrase_spans_for_terms(
+                    cleaned_question,
+                    LOW_DEPOSIT_RECOMMENDATION_TERMS,
+                )
+            )
+    if _is_missing_lookup(cleaned_question):
+        spans.extend(_phrase_spans_for_terms(cleaned_question, MISSING_LOOKUP_TERMS))
+    return _merge_spans(spans)
+
+
+def _has_uncovered_clause_topic(
+    cleaned_question: str,
+    covered_spans: list[tuple[int, int]],
+) -> bool:
+    return _has_uncovered_phrase(
+        cleaned_question,
+        LEASE_CLAUSE_TOPIC_TERMS,
+        covered_spans,
+    )
+
+
+def _has_uncovered_phrase(
+    cleaned_question: str,
+    phrases: tuple[str, ...],
+    covered_spans: list[tuple[int, int]],
+) -> bool:
+    for span in _phrase_spans_for_terms(cleaned_question, phrases):
+        if not _span_is_covered(span, covered_spans):
+            return True
+    return False
+
+
+def _has_meaningful_uncovered_terms(
+    cleaned_question: str,
+    covered_spans: list[tuple[int, int]],
+) -> bool:
+    uncovered_text = _mask_spans(cleaned_question, covered_spans)
+    for token in re.findall(r"[a-z0-9]+(?:'[a-z0-9]+)?", uncovered_text):
+        if len(token) <= 1:
+            continue
+        if token in GENERIC_UNCOVERED_WORDS:
+            continue
+        return True
+    return False
+
+
+def _mask_spans(value: str, spans: list[tuple[int, int]]) -> str:
+    characters = list(value)
+    for start, end in spans:
+        for index in range(max(start, 0), min(end, len(characters))):
+            characters[index] = " "
+    return "".join(characters)
+
+
+def _phrase_spans_for_terms(
+    value: str,
+    terms: tuple[str, ...],
+) -> list[tuple[int, int]]:
+    return [
+        span
+        for term in terms
+        for span in _phrase_spans(value, term)
+    ]
+
+
+def _span_is_covered(
+    span: tuple[int, int],
+    covered_spans: list[tuple[int, int]],
+) -> bool:
+    return any(start <= span[0] and span[1] <= end for start, end in covered_spans)
+
+
+def _merge_spans(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    merged: list[tuple[int, int]] = []
+    for start, end in sorted(spans):
+        if not merged or start > merged[-1][1]:
+            merged.append((start, end))
+            continue
+        merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+    return merged
+
+
+def _has_unhandled_recommendation_intent(
+    cleaned_question: str,
+    comparison_requests: list[SummaryComparisonRequest],
+) -> bool:
+    if not _contains_any(cleaned_question, RECOMMENDATION_TERMS):
+        return False
+    return not any(request.intent == "recommendation" for request in comparison_requests)
 
 
 def _answer_summary_comparison_question(
@@ -1731,7 +2249,9 @@ def _answer_summary_comparison_question(
     ]
     _, selected_summary, selected_value, _ = winners[0]
     adjective = _comparison_adjective(field, request.mode)
-    if len(winners) == 1:
+    if request.intent == "recommendation":
+        answer = _format_recommendation_answer(field, adjective, selected_value, winners)
+    elif len(winners) == 1:
         answer = _format_single_comparison_answer(
             field,
             adjective,
@@ -1863,33 +2383,170 @@ def _answer_summary_lookup_question(
     )
 
 
-def _summary_lookup_field(question: str) -> SummaryFieldSpec | None:
+def _answer_summary_multi_lookup_question(
+    question: str,
+    summaries: list[LeaseSummaryRecord],
+    fields: list[SummaryFieldSpec],
+) -> RAGChatResponse:
+    answer = _format_multi_field_lookup_answer(summaries, fields)
+    evidence_values = [
+        _format_summary_value(_summary_field_value(summary, field))
+        for summary in summaries
+        for field in fields
+        if _summary_has_value(_summary_field_value(summary, field))
+    ]
+    evidence = "; ".join(evidence_values) or ", ".join(field.label for field in fields)
+    return RAGChatResponse(
+        question=question,
+        answer=answer,
+        citations=[_summary_citation(summary) for summary in summaries],
+        verification=_supported_chat_verification(answer, evidence),
+        warnings=[],
+    )
+
+
+def _summary_lookup_fields(question: str) -> list[SummaryFieldSpec]:
     cleaned = _clean_question(question)
-    for field in SUMMARY_LOOKUP_FIELDS:
-        if _summary_field_matches(cleaned, field):
-            return field
-    return None
+    field_spans = [
+        (field, _summary_field_match_spans(cleaned, field))
+        for field in SUMMARY_LOOKUP_FIELDS
+    ]
+
+    matched_fields: list[tuple[int, int, SummaryFieldSpec]] = []
+    for field_index, (field, spans) in enumerate(field_spans):
+        if not spans:
+            continue
+        non_contained_spans = [
+            span
+            for span in spans
+            if not _span_is_contained_in_more_specific_match(span, field, field_spans)
+        ]
+        if non_contained_spans:
+            matched_fields.append(
+                (min(span[0] for span in non_contained_spans), field_index, field)
+            )
+
+    return [
+        field
+        for _, _, field in sorted(
+            matched_fields,
+            key=lambda item: (item[0], item[1]),
+        )
+    ]
 
 
 def _summary_comparison_request(question: str) -> SummaryComparisonRequest | None:
+    requests = _summary_comparison_requests(question)
+    return requests[0] if requests else None
+
+
+def _summary_comparison_requests(question: str) -> list[SummaryComparisonRequest]:
     cleaned = _clean_question(question)
+    requests: list[SummaryComparisonRequest] = []
     for spec in SUMMARY_COMPARISON_FIELDS:
         if not _summary_field_matches(cleaned, spec.field):
             continue
         mode = _comparison_mode(cleaned, spec.kind)
         if mode is not None:
-            return SummaryComparisonRequest(spec=spec, mode=mode)
+            _append_unique_comparison_request(
+                requests,
+                SummaryComparisonRequest(spec=spec, mode=mode),
+            )
+
+    recommendation = _recommendation_comparison_request(cleaned)
+    if recommendation is not None:
+        _append_unique_comparison_request(requests, recommendation)
+
+    lookup_fields = _summary_lookup_fields(cleaned)
+    lookup_field_names = {field.field_name for field in lookup_fields}
+    if MONTHLY_RENT_FIELD.field_name in lookup_field_names:
+        rent_lookup_mode = _comparison_mode(cleaned, "money")
+        if rent_lookup_mode is not None:
+            _append_unique_comparison_request(
+                requests,
+                SummaryComparisonRequest(
+                    spec=SummaryComparisonSpec(MONTHLY_RENT_FIELD, "money"),
+                    mode=rent_lookup_mode,
+                ),
+            )
+
     implied_rent_mode = _implied_monthly_rent_comparison_mode(cleaned)
     if implied_rent_mode is not None:
+        _append_unique_comparison_request(
+            requests,
+            SummaryComparisonRequest(
+                spec=SummaryComparisonSpec(MONTHLY_RENT_FIELD, "money"),
+                mode=implied_rent_mode,
+            ),
+        )
+    return requests
+
+
+def _append_unique_comparison_request(
+    requests: list[SummaryComparisonRequest],
+    request: SummaryComparisonRequest,
+) -> None:
+    key = (request.spec.field.field_name, request.mode, request.intent)
+    if any(
+        (existing.spec.field.field_name, existing.mode, existing.intent) == key
+        for existing in requests
+    ):
+        return
+    requests.append(request)
+
+
+def _recommendation_comparison_request(
+    cleaned_question: str,
+) -> SummaryComparisonRequest | None:
+    if not _contains_any(cleaned_question, RECOMMENDATION_TERMS):
+        return None
+    if _contains_any(cleaned_question, LOW_RENT_RECOMMENDATION_TERMS):
         return SummaryComparisonRequest(
             spec=SummaryComparisonSpec(MONTHLY_RENT_FIELD, "money"),
-            mode=implied_rent_mode,
+            mode="lowest",
+            intent="recommendation",
+        )
+    if _contains_any(cleaned_question, LOW_DEPOSIT_RECOMMENDATION_TERMS):
+        return SummaryComparisonRequest(
+            spec=SummaryComparisonSpec(SECURITY_DEPOSIT_FIELD, "money"),
+            mode="lowest",
+            intent="recommendation",
         )
     return None
 
 
 def _summary_field_matches(cleaned_question: str, field: SummaryFieldSpec) -> bool:
-    return any(_contains_phrase(cleaned_question, alias) for alias in field.aliases)
+    return bool(_summary_field_match_spans(cleaned_question, field))
+
+
+def _summary_field_match_spans(
+    cleaned_question: str,
+    field: SummaryFieldSpec,
+) -> list[tuple[int, int]]:
+    spans = {
+        span
+        for alias in field.aliases
+        for span in _phrase_spans(cleaned_question, alias)
+    }
+    return sorted(spans)
+
+
+def _span_is_contained_in_more_specific_match(
+    span: tuple[int, int],
+    field: SummaryFieldSpec,
+    field_spans: list[tuple[SummaryFieldSpec, list[tuple[int, int]]]],
+) -> bool:
+    span_length = span[1] - span[0]
+    for other_field, other_spans in field_spans:
+        if other_field == field:
+            continue
+        for other_span in other_spans:
+            other_length = other_span[1] - other_span[0]
+            if other_length <= span_length:
+                continue
+            if other_span[0] <= span[0] and span[1] <= other_span[1]:
+                return True
+    return False
 
 
 def _comparison_mode(cleaned_question: str, kind: str) -> str | None:
@@ -1934,16 +2591,20 @@ def _clean_question(question: str) -> str:
 
 
 def _contains_phrase(value: str, phrase: str) -> bool:
+    return bool(_phrase_spans(value, phrase))
+
+
+def _phrase_spans(value: str, phrase: str) -> list[tuple[int, int]]:
     cleaned_phrase = phrase.strip().lower()
     if not cleaned_phrase:
-        return False
-    return (
-        re.search(
+        return []
+    return [
+        (match.start(), match.end())
+        for match in re.finditer(
             rf"(?<![a-z0-9]){re.escape(cleaned_phrase)}(?![a-z0-9])",
             value,
         )
-        is not None
-    )
+    ]
 
 
 def _has_summary_comparison_intent(question: str) -> bool:
@@ -2104,6 +2765,58 @@ def _format_multi_list_lookup_answer(
     )
 
 
+def _format_multi_field_lookup_answer(
+    summaries: list[LeaseSummaryRecord],
+    fields: list[SummaryFieldSpec],
+) -> str:
+    if len(summaries) == 1:
+        summary = summaries[0]
+        return (
+            f"For {_summary_human_label(summary, 1, fallback_to_document=True)}:\n\n"
+            + _format_multi_field_lines(summary, fields)
+        )
+
+    sections = [
+        (
+            f"- For {_summary_human_label(summary, index, fallback_to_document=True)}:\n"
+            + _format_multi_field_lines(summary, fields, prefix="  ")
+        )
+        for index, summary in enumerate(summaries, start=1)
+    ]
+    return "The requested lease details are:\n\n" + "\n\n".join(sections)
+
+
+def _format_multi_field_lines(
+    summary: LeaseSummaryRecord,
+    fields: list[SummaryFieldSpec],
+    prefix: str = "",
+) -> str:
+    lines: list[str] = []
+    for field in fields:
+        raw_value = _summary_field_value(summary, field)
+        label = _display_field_label(field)
+        if not _summary_has_value(raw_value):
+            lines.append(f"{prefix}- {label}: Not stated in the indexed summary")
+            continue
+
+        value = _format_summary_value(raw_value)
+        if field.is_list:
+            items = _summary_list_items(value)
+            if not items:
+                lines.append(f"{prefix}- {label}: Not stated in the indexed summary")
+                continue
+            lines.append(f"{prefix}- {label}:")
+            lines.extend(f"{prefix}  - {item}" for item in items)
+            continue
+
+        lines.append(f"{prefix}- {label}: {value}")
+    return "\n".join(lines)
+
+
+def _display_field_label(field: SummaryFieldSpec) -> str:
+    return field.label[:1].upper() + field.label[1:]
+
+
 def _format_single_comparison_answer(
     field: SummaryFieldSpec,
     adjective: str,
@@ -2136,6 +2849,39 @@ def _format_tied_comparison_answer(
             for index, summary, _, _ in winners
         )
     )
+
+
+def _format_recommendation_answer(
+    field: SummaryFieldSpec,
+    adjective: str,
+    selected_value: str,
+    winners: list[tuple[int, LeaseSummaryRecord, str, Any]],
+) -> str:
+    basis = _recommendation_basis_label(field, adjective)
+    if len(winners) == 1:
+        index, summary, _, _ = winners[0]
+        return (
+            f"Recommended based on {basis}:\n\n"
+            f"- {_summary_human_label(summary, index)} has the {basis} "
+            f"at {selected_value}."
+        )
+    return (
+        f"Recommended based on {basis}:\n\n"
+        f"The {basis} is {selected_value}. "
+        "These leases are tied:\n\n"
+        + "\n".join(
+            f"- {_summary_human_label(summary, index)}"
+            for index, summary, _, _ in winners
+        )
+    )
+
+
+def _recommendation_basis_label(field: SummaryFieldSpec, adjective: str) -> str:
+    if field.field_name == "monthly_rent_amount" and adjective == "cheapest":
+        return "lowest monthly rent"
+    if field.field_name == "monthly_rent_amount" and adjective == "most expensive":
+        return "highest monthly rent"
+    return f"{adjective} {field.label}"
 
 
 def _format_missing_comparison_block(
