@@ -239,9 +239,17 @@ def compare_indexed_leases(
     service_factory: LeaseServiceFactoryDependency,
     rag_service_factory: RAGServiceFactoryDependency,
 ) -> CompareResponse:
-    lease_a_text = _extract_indexed_text(request.lease_a_key, rag_service_factory)
-    lease_b_text = _extract_indexed_text(request.lease_b_key, rag_service_factory)
-    return _compare_text(lease_a_text, lease_b_text, service_factory)
+    lease_a_summary = _get_or_summarise_indexed_lease(
+        request.lease_a_key,
+        service_factory,
+        rag_service_factory,
+    )
+    lease_b_summary = _get_or_summarise_indexed_lease(
+        request.lease_b_key,
+        service_factory,
+        rag_service_factory,
+    )
+    return _compare_summaries(lease_a_summary, lease_b_summary, service_factory)
 
 
 @app.get("/rag/status", response_model=RAGStatusResponse)
@@ -582,6 +590,35 @@ def _summarise_text(
         return service.summarise(validated_text)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except ValidationError as exc:
+        raise HTTPException(
+            status_code=500,
+            detail="Azure OpenAI environment configuration is missing or invalid.",
+        ) from exc
+    except LLMResponseError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+def _get_or_summarise_indexed_lease(
+    key: str,
+    service_factory: Callable[[], LeaseSummariserService],
+    rag_service_factory: Callable[[], RAGService],
+) -> SummariseResponse:
+    stored = _get_stored_summary(key, rag_service_factory)
+    if stored is not None:
+        return stored
+    lease_text = _extract_indexed_text(key, rag_service_factory)
+    return _summarise_text(lease_text, service_factory)
+
+
+def _compare_summaries(
+    lease_a_summary: SummariseResponse,
+    lease_b_summary: SummariseResponse,
+    service_factory: Callable[[], LeaseSummariserService],
+) -> CompareResponse:
+    try:
+        service = service_factory()
+        return service.compare_summaries(lease_a_summary, lease_b_summary)
     except ValidationError as exc:
         raise HTTPException(
             status_code=500,

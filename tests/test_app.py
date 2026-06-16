@@ -66,8 +66,54 @@ def make_docx_bytes(text: str) -> bytes:
     return buffer.getvalue()
 
 
+def make_summary_response(
+    *,
+    tenant_name: str = "Alex Rivera",
+    rent: str = "1,500 pounds",
+    property_address: str = "12 Garden Street, London",
+) -> SummariseResponse:
+    return SummariseResponse(
+        extraction=LeaseExtraction(
+            tenant_name=tenant_name,
+            landlord_name="Morgan Properties",
+            property_address=property_address,
+            lease_start_date="1 January 2026",
+            lease_end_date="31 December 2026",
+            monthly_rent_amount=rent,
+            rent_payment_due_date="first day of each month",
+            security_deposit_amount="1,500 pounds",
+            notice_period_to_vacate="two months",
+            tenant_obligations=["Keep the premises clean."],
+            landlord_obligations=["Give notice before entering."],
+            unusual_clauses=None,
+            plain_english_summary="Alex rents the property for one year.",
+        ),
+        verification=GuardrailResult(
+            overall_supported=True,
+            checks=[
+                VerificationItem(
+                    field_name="monthly_rent_amount",
+                    status=VerificationStatus.supported,
+                    extracted_value=rent,
+                    evidence=rent,
+                )
+            ],
+        ),
+        warnings=[],
+    )
+
+
 class FakeLeaseService:
+    summarise_inputs: list[str] = []
+    compare_summary_calls: list[tuple[SummariseResponse, SummariseResponse]] = []
+
+    @classmethod
+    def reset(cls) -> None:
+        cls.summarise_inputs = []
+        cls.compare_summary_calls = []
+
     def summarise(self, lease_text: str) -> SummariseResponse:
+        self.summarise_inputs.append(lease_text)
         extraction = LeaseExtraction(
             tenant_name="Alex Rivera",
             landlord_name=None,
@@ -137,6 +183,29 @@ class FakeLeaseService:
             ),
         }
 
+    def compare_summaries(
+        self,
+        lease_a_summary: SummariseResponse,
+        lease_b_summary: SummariseResponse,
+    ):
+        self.compare_summary_calls.append((lease_a_summary, lease_b_summary))
+        return {
+            "lease_a": lease_a_summary,
+            "lease_b": lease_b_summary,
+            "comparison": LeaseComparison(
+                summary="Lease B has a higher rent and longer notice period.",
+                differences=[
+                    LeaseDifference(
+                        field_name="monthly_rent_amount",
+                        lease_a_value=lease_a_summary.extraction.monthly_rent_amount,
+                        lease_b_value=lease_b_summary.extraction.monthly_rent_amount,
+                        difference="Lease B costs more per month.",
+                        practical_impact="Lease A is cheaper month to month.",
+                    )
+                ],
+            ),
+        }
+
 
 class FakeS3LeaseStorage:
     def __init__(self) -> None:
@@ -172,6 +241,14 @@ class FakeS3LeaseStorage:
 
 
 class FakeRAGService:
+    stored_summaries: dict[str, SummariseResponse] = {}
+    indexed_text_requests: list[str] = []
+
+    @classmethod
+    def reset(cls) -> None:
+        cls.stored_summaries = {}
+        cls.indexed_text_requests = []
+
     def status(self) -> RAGStatusResponse:
         return RAGStatusResponse(
             collection_name="lease_chunks",
@@ -218,11 +295,15 @@ class FakeRAGService:
         )
 
     def lease_text_from_index(self, key: str) -> str:
+        self.indexed_text_requests.append(key)
         if not key.startswith("sample_leases/"):
             raise RAGInvalidKeyError("S3 key must be inside the configured S3_PREFIX.")
         if key == "sample_leases/missing.txt":
             raise RAGLeaseNotIndexedError(f"Indexed lease was not found: {key}")
         return make_lease_text(f"indexed-{key}")
+
+    def get_stored_summary(self, key: str) -> SummariseResponse | None:
+        return self.stored_summaries.get(key)
 
     def chat(self, question: str, lease_keys, history, top_k: int) -> RAGChatResponse:
         assert question == "When is rent due?"
@@ -534,6 +615,82 @@ def test_compare_indexed_leases():
 
     assert response.status_code == 200
     assert response.json()["comparison"]["differences"][0]["field_name"] == "monthly_rent_amount"
+
+
+def test_compare_indexed_uses_stored_summaries_without_reconstructing_text():
+    FakeLeaseService.reset()
+    FakeRAGService.reset()
+    FakeRAGService.stored_summaries = {
+        "sample_leases/valid_lease_a.txt": make_summary_response(
+            tenant_name="Stored Tenant A",
+            rent="1,100 pounds",
+            property_address="Stored Address A",
+        ),
+        "sample_leases/valid_lease_b.txt": make_summary_response(
+            tenant_name="Stored Tenant B",
+            rent="1,700 pounds",
+            property_address="Stored Address B",
+        ),
+    }
+    try:
+        response = client.post(
+            "/compare-indexed",
+            json={
+                "lease_a_key": "sample_leases/valid_lease_a.txt",
+                "lease_b_key": "sample_leases/valid_lease_b.txt",
+            },
+        )
+    finally:
+        stored_text_requests = list(FakeRAGService.indexed_text_requests)
+        summarise_inputs = list(FakeLeaseService.summarise_inputs)
+        compare_summary_calls = list(FakeLeaseService.compare_summary_calls)
+        FakeRAGService.reset()
+        FakeLeaseService.reset()
+
+    body = response.json()
+    assert response.status_code == 200
+    assert body["lease_a"]["extraction"]["tenant_name"] == "Stored Tenant A"
+    assert body["lease_b"]["extraction"]["tenant_name"] == "Stored Tenant B"
+    assert body["comparison"]["differences"][0]["lease_a_value"] == "1,100 pounds"
+    assert body["comparison"]["differences"][0]["lease_b_value"] == "1,700 pounds"
+    assert stored_text_requests == []
+    assert summarise_inputs == []
+    assert len(compare_summary_calls) == 1
+
+
+def test_compare_indexed_falls_back_to_reconstructed_text_when_summary_missing():
+    FakeLeaseService.reset()
+    FakeRAGService.reset()
+    FakeRAGService.stored_summaries = {
+        "sample_leases/valid_lease_a.txt": make_summary_response(
+            tenant_name="Stored Tenant A",
+            rent="1,100 pounds",
+            property_address="Stored Address A",
+        )
+    }
+    try:
+        response = client.post(
+            "/compare-indexed",
+            json={
+                "lease_a_key": "sample_leases/valid_lease_a.txt",
+                "lease_b_key": "sample_leases/valid_lease_b.txt",
+            },
+        )
+    finally:
+        stored_text_requests = list(FakeRAGService.indexed_text_requests)
+        summarise_inputs = list(FakeLeaseService.summarise_inputs)
+        compare_summary_calls = list(FakeLeaseService.compare_summary_calls)
+        FakeRAGService.reset()
+        FakeLeaseService.reset()
+
+    body = response.json()
+    assert response.status_code == 200
+    assert body["lease_a"]["extraction"]["tenant_name"] == "Stored Tenant A"
+    assert body["lease_b"]["extraction"]["tenant_name"] == "Alex Rivera"
+    assert stored_text_requests == ["sample_leases/valid_lease_b.txt"]
+    assert len(summarise_inputs) == 1
+    assert "indexed-sample_leases/valid_lease_b.txt" in summarise_inputs[0]
+    assert len(compare_summary_calls) == 1
 
 
 def test_summarise_s3_returns_404_when_key_missing():
