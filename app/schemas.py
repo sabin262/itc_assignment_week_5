@@ -275,6 +275,7 @@ class RAGChatStoredMessage(BaseModel):
     verification: GuardrailResult | None = None
     warnings: list[str] = Field(default_factory=list)
     created_at: str | None = None
+    ragas_scores: RAGEvalResult | None = None
 
 
 class RAGChatSessionSummary(BaseModel):

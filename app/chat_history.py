@@ -155,6 +155,11 @@ class DynamoDBChatHistoryStore:
                     else None
                 ),
                 warnings=response.warnings,
+                ragas_scores=(
+                    response.eval.model_dump(mode="json")
+                    if response.eval is not None
+                    else None
+                ),
             )
         )
         self._table.put_item(
@@ -221,6 +226,11 @@ class DynamoDBChatHistoryStore:
                         else None
                     ),
                     warnings=response.warnings,
+                    ragas_scores=(
+                        response.eval.model_dump(mode="json")
+                        if response.eval is not None
+                        else None
+                    ),
                 ),
             ]
         )
@@ -450,6 +460,7 @@ def _message_item(
     citations: list[dict[str, Any]] | None = None,
     verification: dict[str, Any] | None = None,
     warnings: list[str] | None = None,
+    ragas_scores: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     return {
         "pk": pk,
@@ -461,6 +472,7 @@ def _message_item(
         "verification": verification,
         "warnings": warnings or [],
         "created_at": created_at,
+        "ragas_scores": ragas_scores,
     }
 
 
@@ -473,6 +485,7 @@ def _stored_message_payload(
     citations: list[dict[str, Any]] | None = None,
     verification: dict[str, Any] | None = None,
     warnings: list[str] | None = None,
+    ragas_scores: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     return {
         "sequence": sequence,
@@ -482,6 +495,7 @@ def _stored_message_payload(
         "verification": verification,
         "warnings": warnings or [],
         "created_at": created_at,
+        "ragas_scores": ragas_scores,
     }
 
 
@@ -508,4 +522,5 @@ def _stored_message_from_item(item: dict[str, Any]) -> RAGChatStoredMessage:
         verification=item.get("verification"),
         warnings=item.get("warnings") or [],
         created_at=item.get("created_at"),
+        ragas_scores=item.get("ragas_scores"),
     )

@@ -503,6 +503,13 @@ def _load_chat_sessions() -> list[dict[str, object]]:
     return [session for session in sessions if isinstance(session, dict)]
 
 
+def _normalize_stored_message(message: dict[str, object]) -> dict[str, object]:
+    """Remap ragas_scores → eval so the render layer works uniformly."""
+    if "ragas_scores" in message and message["ragas_scores"] is not None:
+        message = {**message, "eval": message["ragas_scores"]}
+    return message
+
+
 def _load_chat_session(session_id: str, leases: list[S3LeaseOption]) -> None:
     response = call_api_get(f"/rag/chat/sessions/{session_id}")
     if not isinstance(response, dict):
@@ -510,7 +517,7 @@ def _load_chat_session(session_id: str, leases: list[S3LeaseOption]) -> None:
 
     st.session_state["rag_chat_session_id"] = response.get("session_id")
     st.session_state["rag_chat_history"] = [
-        message
+        _normalize_stored_message(message)
         for message in response.get("messages") or []
         if isinstance(message, dict)
     ]
